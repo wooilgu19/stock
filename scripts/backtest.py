@@ -38,10 +38,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--symbols", nargs="+", help="only these symbols (default: all)")
 
     strategy = parser.add_argument_group("strategy")
-    strategy.add_argument("--strategy", choices=["moving-average", "lstm"], default="moving-average")
+    strategy.add_argument("--strategy", choices=["moving-average", "lstm", "orb"], default="moving-average")
     strategy.add_argument("--short", type=int, default=5, help="moving-average short window (ticks)")
     strategy.add_argument("--long", type=int, default=20, help="moving-average long window (ticks)")
     strategy.add_argument("--model", default="models/lstm_v1.pt", help="LSTM checkpoint")
+    strategy.add_argument("--orb-end", type=_clock, default=time(9, 30),
+                          help="orb: KST time the opening range closes")
+    strategy.add_argument("--orb-breakout-ticks", type=int, default=0,
+                          help="orb: KRX tick steps above the range high to trigger")
+    strategy.add_argument("--orb-target", type=float, default=None,
+                          help="orb: take profit at entry + N x range size (default: hold to close)")
+    strategy.add_argument("--orb-min-range", type=float, default=0.0,
+                          help="orb: skip days whose range is narrower than this %% of the low")
+    strategy.add_argument("--orb-max-range", type=float, default=None,
+                          help="orb: skip days whose range is wider than this %% of the low")
     strategy.add_argument("--bar", type=int, default=0,
                           help="run the strategy on N-second bars instead of raw ticks "
                                "(e.g. 60; windows then count bars)")
@@ -78,6 +88,14 @@ def _strategy_factory(args: argparse.Namespace):
         from src.strategies.lstm_strategy import LSTMStrategy  # heavy torch import
         def inner():
             return LSTMStrategy(model_path=args.model)
+    elif args.strategy == "orb":
+        from src.strategies.opening_range import OpeningRangeBreakout
+        orb_kwargs = dict(range_end=args.orb_end, breakout_ticks=args.orb_breakout_ticks,
+                          target_r=args.orb_target, min_range_pct=args.orb_min_range,
+                          max_range_pct=args.orb_max_range)
+        OpeningRangeBreakout(**orb_kwargs)  # validate early
+        def inner():
+            return OpeningRangeBreakout(**orb_kwargs)
     else:
         from src.strategies.moving_average import MovingAverageStrategy
         MovingAverageStrategy(short_window=args.short, long_window=args.long)  # validate early

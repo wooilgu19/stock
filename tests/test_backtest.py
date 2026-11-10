@@ -208,3 +208,20 @@ def test_cli_bar_mode(tmp_path, capsys):
     assert main([str(path), "--bar", "60", "--short", "2", "--long", "3",
                  "--no-entry-before", "09:00", "--by", "symbol"]) == 0
     assert "days=1" in capsys.readouterr().out
+
+
+def test_cli_orb_strategy(tmp_path, capsys):
+    from scripts.backtest import main
+
+    path = tmp_path / "ticks_20261102.jsonl"
+    rows = []
+    # 09:10-09:25 range 100-102, breakout at 09:40, close higher
+    for minute, price in [(0, 100), (5, 102), (10, 100), (30, 104), (40, 106)]:
+        ts = (BASE + timedelta(minutes=minute)).isoformat()
+        rows.append(json.dumps({"ts": minute, "payload": {"symbol": "005930", "price": price,
+                                                          "volume": 1, "timestamp": ts}}))
+    path.write_text("\n".join(rows), encoding="utf-8")
+    assert main([str(path), "--strategy", "orb", "--commission", "0", "--sell-tax", "0",
+                 "--by", "symbol"]) == 0
+    out = capsys.readouterr().out
+    assert "days=1" in out and "005930" in out
