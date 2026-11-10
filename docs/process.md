@@ -156,6 +156,19 @@
 
   → 실전에서는 **장전 동시호가(08:30~09:00)에 시장가/시가 주문**으로 시가 그대로 체결되게 해야 한다(장중 추격 매수 금지). 영업점 계좌 수수료(0.147%)면 우위가 사라질 수 있다.
 
+### rsi2 일봉 모의투자 흐름 (11/10 구축, 모의투자 계정 대기)
+
+장중 틱 파이프라인(`src.main`)과 별개. `scripts/daily_paper.py`(`src/daily/paper.py`):
+
+- **plan**(평일 16:30): 모의투자 체결 확인(reconcile) → 최신 스냅샷 편입 종목 + 보유 종목 일봉 갱신 → 모의투자 잔고 조회(`VTTC8434R`) → **백테스트와 같은 판단 함수 `decide_orders`**(백테스터에서 분리, 결과 동일 확인)로 다음 날 주문 계획 `data/daily/paper/plan_YYYYMMDD.json`. 15:40 전에 돌면 당일 미완성 봉 대신 전일 종가 사용.
+- **execute**(평일 08:40, 실패분만 09:01 재시도): 계획의 매도 → 매수를 **기준 종가 ±5% 지정가**로 장전 동시호가에 제출(기존 `KISOrderExecutor`, 지정가 전용 원칙 유지). 시가가 ±5% 넘게 갭이 나면 미체결. **08:30~09:10 밖에서는 거부**(PC가 늦게 켜져 오후에 체결되면 백테스트와 다른 매매가 되므로 그날은 건너뜀). 신호일 당일·5일 넘은 계획도 거부. 같은 주문 재전송 방지(저널 기준).
+- **report**: `data/daily/paper/journal.csv`의 체결가 vs 그날 공식 시가 → **체결 차이(%)**, 양수 = 백테스트보다 불리. 이게 모의투자로 확인할 핵심 지표(백테스트에서 1호가 불리하면 CAGR 12.5% → 4.4%).
+- 사이징: 1종목당 (평가금액, 최대 `--capital` 1,000만) ÷ 5. 매도 대금은 같은 날 매수에 재사용(KRX 허용), 지정가 기준으로 현금 확인.
+- 일봉 캐시 이어받기가 최근 7일을 다시 받아 덮어쓰도록 변경 — 장중에 받은 미완성 봉이 캐시에 굳어지는 문제 방지.
+- 모의투자 키(`KIS_PAPER_APPKEY`/`APPSECRET`/`CANO`)가 없으면 plan은 빈 계좌 1,000만으로 dry run. **11/10 dry run**: 삼성화재(000810) 1건 매수 신호 — 종가 601,000 > 200일선 577,618, RSI(2) 7.1. 수작업 계산과 일치.
+- 스케줄 등록: 관리자 PowerShell에서 `powershell -ExecutionPolicy Bypass -File scripts\register_daily_paper.ps1`(StockDailyPlan 16:30, StockDailyExecute 08:40·09:01, S4U). 로그 `logs/daily_<명령>_YYYYMMDD.log`.
+- 미확인: 모의투자 서버가 08:30~09:00 장전 동시호가 주문을 받는지(안 받으면 08:40분은 오류 → 09:01 재시도가 장 시작 직후 지정가로 체결), 주문 TR ID(`VTTC0802U/0801U`)가 현재도 유효한지.
+
 ## 2026-10-04 ~ 10-25
 
 ### 커밋된 작업 (10/11 ~ 10/19)
@@ -424,7 +437,7 @@
 
 ```powershell
 cd "D:\2_교육\works\Stock"
-.\.venv\Scripts\python.exe -m pytest -q                       # 272개
+.\.venv\Scripts\python.exe -m pytest -q                       # 285개
 .\.venv\Scripts\python.exe scripts\train_lstm.py --batch-size 64   # data/ticks/ticks_[0-9]*.jsonl로 학습 (마지막 날 통째로 검증, lookahead 기본 300)
 .\.venv\Scripts\python.exe -m src.screener                         # 오늘의 선정 종목 출력 (토큰 발급 1분당 1회 주의)
 .\.venv\Scripts\python.exe scripts\backtest.py --symbols 005930 --short 200 --long 1000   # 오프라인 백테스트(장부·Redis 안 건드림, 비용 반영). 옵션은 --help

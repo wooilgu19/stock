@@ -52,7 +52,8 @@ def test_update_cache_only_fetches_missing_days(tmp_path):
     client.calls.clear()
     added = update_cache(client, "005930", tmp_path, date(2024, 1, 1), end, sleep=NO_SLEEP)
     assert added == 50
-    assert client.calls[0]["FID_INPUT_DATE_1"] == client.days[200].strftime("%Y%m%d")
+    # re-fetches a 7-day overlap so a bar cached mid-session gets its final values
+    assert client.calls[0]["FID_INPUT_DATE_1"] == client.days[199 - 7].strftime("%Y%m%d")
     assert len(read_bars(tmp_path / "005930.csv")) == 250
 
 

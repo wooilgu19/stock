@@ -123,6 +123,54 @@ class _Holding:
     bars_held: int = 0
 
 
+@dataclass(frozen=True)
+class HeldPosition:
+    """What the close-of-day decision needs to know about a holding."""
+
+    entry_price: float
+    bars_held: int
+
+
+def apply_universe(signals: Signals, eligible: pd.DataFrame | None, panel: Panel) -> Signals:
+    """Restrict *entries* to point-in-time members; exits are never blocked."""
+    if eligible is None:
+        return signals
+    allowed = eligible.reindex(index=panel.close.index, columns=panel.close.columns,
+                               fill_value=False).astype(bool)
+    return Signals(signals.entry.fillna(False).astype(bool) & allowed, signals.exit, signals.score)
+
+
+def decide_orders(day: pd.Timestamp, signals: Signals, closes: pd.DataFrame,
+                  holdings: dict[str, HeldPosition], cfg: DailyConfig,
+                  already_exiting: Iterable[str] = ()) -> tuple[dict[str, str], list[str]]:
+    """Close-of-``day`` decision shared by the backtest and live paper trading:
+    returns (new exits {symbol: reason}, entries ranked best first) to send
+    at the next open.  Entries fill the slots left after those exits."""
+    exiting = set(already_exiting)
+    exits: dict[str, str] = {}
+    for symbol, h in holdings.items():
+        if symbol in exiting:
+            continue
+        close = closes.at[day, symbol] if symbol in closes.columns else np.nan
+        exit_flag = symbol in signals.exit.columns and bool(signals.exit.at[day, symbol])
+        if exit_flag:
+            exits[symbol] = "signal"
+        elif (cfg.stop_loss_pct is not None and np.isfinite(close)
+              and close <= h.entry_price * (1 - cfg.stop_loss_pct / 100)):
+            exits[symbol] = "stop"
+        elif cfg.max_hold_days is not None and h.bars_held >= cfg.max_hold_days:
+            exits[symbol] = "time"
+    free = cfg.max_positions - len(holdings) + len(exiting | set(exits))
+    if free <= 0:
+        return exits, []
+    row = signals.entry.loc[day]
+    candidates = [s for s in row.index[row.fillna(False).astype(bool)]
+                  if s not in holdings and np.isfinite(closes.at[day, s])]
+    candidates.sort(key=lambda s: signals.score.at[day, s]
+                    if np.isfinite(signals.score.at[day, s]) else -np.inf, reverse=True)
+    return exits, candidates[:free]
+
+
 @dataclass
 class DailyResult:
     equity: pd.Series
@@ -136,12 +184,8 @@ def run_daily_backtest(panel: Panel, strategy: Strategy, config: DailyConfig | N
     """``eligible`` (same shape as the panel) restricts *new entries* to
     point-in-time universe members; exits are never blocked by it."""
     cfg = config or DailyConfig()
-    signals = strategy(panel)  # computed on full history so indicators are warm at `start`
-    if eligible is not None:
-        allowed = eligible.reindex(index=panel.close.index, columns=panel.close.columns,
-                                   fill_value=False).astype(bool)
-        signals = Signals(signals.entry.fillna(False).astype(bool) & allowed,
-                          signals.exit, signals.score)
+    # computed on full history so indicators are warm at `start`
+    signals = apply_universe(strategy(panel), eligible, panel)
     dates = panel.close.index
     mask = np.ones(len(dates), dtype=bool)
     if start is not None:
@@ -218,25 +262,10 @@ def run_daily_backtest(panel: Panel, strategy: Strategy, config: DailyConfig | N
         exposure_values.append(invested / equity if equity > 0 else 0.0)
 
         # 3) close: decide tomorrow's orders
-        for symbol, h in holdings.items():
-            if symbol in pending_exit:
-                continue
-            close = closes.at[day, symbol]
-            if bool(signals.exit.at[day, symbol]):
-                pending_exit[symbol] = "signal"
-            elif (cfg.stop_loss_pct is not None and np.isfinite(close)
-                  and close <= h.price * (1 - cfg.stop_loss_pct / 100)):
-                pending_exit[symbol] = "stop"
-            elif cfg.max_hold_days is not None and h.bars_held >= cfg.max_hold_days:
-                pending_exit[symbol] = "time"
-        free = cfg.max_positions - len(holdings) + len(pending_exit)
-        if free > 0:
-            row = signals.entry.loc[day]
-            candidates = [s for s in row.index[row.fillna(False).astype(bool)]
-                          if s not in holdings and np.isfinite(closes.at[day, s])]
-            candidates.sort(key=lambda s: signals.score.at[day, s]
-                            if np.isfinite(signals.score.at[day, s]) else -np.inf, reverse=True)
-            pending_entry = candidates[:free]
+        held = {s: HeldPosition(h.price, h.bars_held) for s, h in holdings.items()}
+        exits, pending_entry = decide_orders(day, signals, closes, held, cfg,
+                                             already_exiting=pending_exit)
+        pending_exit.update(exits)
 
     return DailyResult(pd.Series(equity_values, index=trade_dates),
                        trades, pd.Series(exposure_values, index=trade_dates))

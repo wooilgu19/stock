@@ -143,17 +143,20 @@ def write_bars(path: str | Path, bars: list[DailyBar]) -> None:
 
 
 def update_cache(client: RestClient, symbol: str, directory: str | Path, start: date,
-                 end: date, sleep: Callable[[float], None] = time.sleep) -> int:
-    """Fetch only what the cache lacks and merge it; returns rows added.
+                 end: date, sleep: Callable[[float], None] = time.sleep,
+                 overlap_days: int = 7) -> int:
+    """Fetch what the cache lacks plus the last ``overlap_days`` again, and
+    merge; returns rows added.  The overlap overwrites a bar cached while the
+    market was still open (a partial day) with its final values.
 
     Adjusted prices change after splits/dividends, so a full refetch
     (delete the CSV) is the safe way to refresh history after such events.
     """
     path = Path(directory) / f"{symbol}.csv"
     cached = {b.date: b for b in read_bars(path) if start <= b.date <= end}
-    fetch_from = max(cached) + timedelta(days=1) if cached else start
-    new = fetch_daily(client, symbol, fetch_from, end, sleep=sleep)
-    for bar in new:
+    fetch_from = max(max(cached) - timedelta(days=overlap_days), start) if cached else start
+    before = len(cached)
+    for bar in fetch_daily(client, symbol, fetch_from, end, sleep=sleep):
         cached[bar.date] = bar
     write_bars(path, [cached[d] for d in sorted(cached)])
-    return len(new)
+    return len(cached) - before
