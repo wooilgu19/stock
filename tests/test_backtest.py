@@ -177,3 +177,34 @@ def test_cli_runs_end_to_end(tmp_path, capsys):
     assert main([str(path), "--short", "2", "--long", "3", "--by", "symbol"]) == 0
     out = capsys.readouterr().out
     assert "days=1" in out and "005930" in out
+
+
+def test_no_entry_before_blocks_early_entries_only():
+    # 09:10 buy is blocked, 09:40 buy goes through; exits are never blocked
+    data = ticks([100, 101], step=60) + ticks([102, 104], start=BASE + timedelta(minutes=30))
+    result = run(data, {100: "b", 102: "b", 104: "s"},
+                 BacktestConfig(costs=NO_COSTS, no_entry_before=time(9, 30)))
+    [trip] = result.round_trips
+    assert (trip.entry_price, trip.exit_price) == (102, 104)
+    assert result.rejected["entry_time"] == 1
+
+
+def test_default_costs_match_kis_bankis_schedule():
+    costs = CostModel()
+    assert costs.commission_rate == pytest.approx(0.000140527 + 0.000036396)
+    assert costs.sell_tax_rate == pytest.approx(0.002)
+
+
+def test_cli_bar_mode(tmp_path, capsys):
+    from scripts.backtest import main
+
+    path = tmp_path / "ticks_20261102.jsonl"
+    rows = []
+    for minute, price in enumerate([100, 100, 100, 101, 102, 101, 100, 99, 100, 101]):
+        ts = (BASE + timedelta(minutes=minute)).isoformat()
+        rows.append(json.dumps({"ts": minute, "payload": {"symbol": "005930", "price": price,
+                                                          "volume": 1, "timestamp": ts}}))
+    path.write_text("\n".join(rows), encoding="utf-8")
+    assert main([str(path), "--bar", "60", "--short", "2", "--long", "3",
+                 "--no-entry-before", "09:00", "--by", "symbol"]) == 0
+    assert "days=1" in capsys.readouterr().out

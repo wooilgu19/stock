@@ -42,6 +42,9 @@ def build_parser() -> argparse.ArgumentParser:
     strategy.add_argument("--short", type=int, default=5, help="moving-average short window (ticks)")
     strategy.add_argument("--long", type=int, default=20, help="moving-average long window (ticks)")
     strategy.add_argument("--model", default="models/lstm_v1.pt", help="LSTM checkpoint")
+    strategy.add_argument("--bar", type=int, default=0,
+                          help="run the strategy on N-second bars instead of raw ticks "
+                               "(e.g. 60; windows then count bars)")
 
     execution = parser.add_argument_group("execution")
     execution.add_argument("--quantity", type=int, default=1)
@@ -49,12 +52,15 @@ def build_parser() -> argparse.ArgumentParser:
     execution.add_argument("--end", type=_clock, default=time(15, 30), help="KST session end")
     execution.add_argument("--flatten-at", default="15:20",
                            help="KST time to close all positions, or 'off'")
+    execution.add_argument("--no-entry-before", type=_clock, default=None,
+                           help="KST time before which no new position is opened")
     execution.add_argument("--min-strength", type=float, default=0.0)
     execution.add_argument("--max-order-value", type=float, default=0.0, help="0 = no limit")
     execution.add_argument("--max-daily-loss", type=float, default=0.0, help="0 = no limit")
 
-    costs = parser.add_argument_group("costs (defaults are assumptions; set the real rates)")
-    costs.add_argument("--commission", type=float, default=0.00015, help="fee rate per leg")
+    costs = parser.add_argument_group("costs (defaults: 한국투자증권 BanKIS online, see src/backtest.py)")
+    costs.add_argument("--commission", type=float, default=0.000176923,
+                       help="fee rate per leg incl. KRX/KSD fees")
     costs.add_argument("--sell-tax", type=float, default=0.0020, help="tax rate on sells")
     costs.add_argument("--slippage-ticks", type=int, default=0,
                        help="KRX tick steps against us on each fill")
@@ -66,12 +72,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _strategy_factory(args: argparse.Namespace):
+    if args.bar < 0:
+        raise ValueError("--bar cannot be negative")
     if args.strategy == "lstm":
         from src.strategies.lstm_strategy import LSTMStrategy  # heavy torch import
-        return lambda: LSTMStrategy(model_path=args.model)
-    from src.strategies.moving_average import MovingAverageStrategy
-    MovingAverageStrategy(short_window=args.short, long_window=args.long)  # validate early
-    return lambda: MovingAverageStrategy(short_window=args.short, long_window=args.long)
+        def inner():
+            return LSTMStrategy(model_path=args.model)
+    else:
+        from src.strategies.moving_average import MovingAverageStrategy
+        MovingAverageStrategy(short_window=args.short, long_window=args.long)  # validate early
+        def inner():
+            return MovingAverageStrategy(short_window=args.short, long_window=args.long)
+    if not args.bar:
+        return inner
+    from src.strategies.bars import BarStrategy
+    return lambda: BarStrategy(inner(), bar_seconds=args.bar)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -87,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
             quantity=args.quantity, min_strength=args.min_strength,
             max_order_value=args.max_order_value, max_daily_loss=args.max_daily_loss,
             session_start=args.start, session_end=args.end, flatten_at=flatten_at,
+            no_entry_before=args.no_entry_before,
             symbols=frozenset(args.symbols) if args.symbols else None,
             costs=CostModel(commission_rate=args.commission, sell_tax_rate=args.sell_tax,
                             slippage_ticks=args.slippage_ticks),
@@ -95,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, FileNotFoundError) as exc:
         parser.error(str(exc))
 
-    print(f"backtesting {args.strategy} on {len(paths)} file(s)", file=sys.stderr)
+    print(f"backtesting {args.strategy}{f' on {args.bar}s bars' if args.bar else ''} on {len(paths)} file(s)", file=sys.stderr)
     result = Backtester(factory, config).run(iter_ticks(paths))
 
     print(f"days={len(result.days)} ticks={result.ticks:,} signals={result.signals:,} "

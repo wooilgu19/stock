@@ -14,11 +14,16 @@ Execution model (deliberately simple, long-only, one position per symbol):
 - Fills happen at the signal's tick price, worsened by ``slippage_ticks``
   KRX tick-size steps (buy higher, sell lower).
 - Costs: ``commission_rate`` on both legs, ``sell_tax_rate`` on the sell
-  leg.  The defaults are assumptions -- override them with the rates that
-  actually apply to the account.
+  leg.  Defaults follow 한국투자증권's published schedule (fee table dated
+  2025-10-27, checked 2026-11-10): BanKIS online fee 0.0140527% plus the
+  KRX/KSD pass-through fee 0.0036396% per leg, and 0.20% on sells
+  (KOSPI 0.05% transaction tax + 0.15% rural special tax; KOSDAQ 0.20%).
+  Override them if the account is not a BanKIS account.
 - Every position is closed at the last seen price at ``flatten_at`` (or at
   the last tick of the day), and every strategy is rebuilt at the start of
   each KST trading day, mirroring a fresh process per day in production.
+- ``no_entry_before`` blocks new entries before a KST time (exits still go
+  through), to skip the noisy opening minutes.
 - Optional risk limits mirror ``RiskGate``: ``min_strength``,
   ``max_order_value`` and ``max_daily_loss`` (gross losses, like
   ``daily_realized_loss``).  Once the loss limit is hit, new entries are
@@ -69,8 +74,8 @@ StrategyFactory = Callable[[], Strategy]
 
 @dataclass(frozen=True)
 class CostModel:
-    commission_rate: float = 0.00015   # per leg, assumed broker fee
-    sell_tax_rate: float = 0.0020      # securities transaction tax on sells, assumed
+    commission_rate: float = 0.000176923  # per leg: BanKIS 0.0140527% + KRX/KSD 0.0036396%
+    sell_tax_rate: float = 0.0020         # on sells: KOSPI 0.05%+0.15%, KOSDAQ 0.20%
     slippage_ticks: int = 0
 
     def __post_init__(self) -> None:
@@ -96,6 +101,7 @@ class BacktestConfig:
     session_start: time = time(9, 0)
     session_end: time = time(15, 30)
     flatten_at: time | None = time(15, 20)
+    no_entry_before: time | None = None
     symbols: frozenset[str] | None = None
     costs: CostModel = field(default_factory=CostModel)
 
@@ -239,6 +245,9 @@ class Backtester:
                     close(signal.symbol, signal.price, tick.timestamp, "signal")
                 continue
             if held is not None:
+                continue
+            if cfg.no_entry_before is not None and local.time() < cfg.no_entry_before:
+                result.rejected["entry_time"] += 1
                 continue
             if cfg.max_daily_loss and daily_loss >= cfg.max_daily_loss:
                 result.rejected["daily_loss"] += 1
