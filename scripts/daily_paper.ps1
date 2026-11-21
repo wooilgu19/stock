@@ -12,3 +12,7 @@ New-Item -ItemType Directory -Force logs | Out-Null
 # cmd.exe redirection keeps python stderr as plain text (see record_market_open.ps1).
 $env:PYTHONIOENCODING = "utf-8"
 cmd.exe /c ".venv\Scripts\python.exe scripts\daily_paper.py $Command >> $logFile 2>&1"
+if ($Command -eq "plan") {
+    # refresh the local trading dashboard (dashboard\index.html) from the new data
+    cmd.exe /c ".venv\Scripts\python.exe scripts\build_dashboard.py >> $logFile 2>&1"
+}

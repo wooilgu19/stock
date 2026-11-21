@@ -177,6 +177,22 @@
 - **첫 실행(11/21 토)**: 1,000만 원으로 장부 시작, 11/20 종가 기준 신호 없음(다음 거래일 주문 0). 11/23(월) 16:30 실행부터 매일 기록.
 - **스케줄 등록 완료(11/21)**: `StockDailyPlan` 평일 16:30, `StockDailyExecute` 평일 08:40·09:01, 둘 다 S4U(관리자 PowerShell에서 `scripts\register_daily_paper.ps1`). 첫 실행 11/23(월). 자체 모의매매에는 StockDailyPlan만 필요하고, StockDailyExecute는 local 모드에서 "할 일 없음"으로 끝난다.
 
+### 소액 실전 모드 (11/21 구축, 꺼진 상태)
+
+`daily_paper.py --mode live`(`src/daily/live.py`). 실전 키(`KIS_APPKEY`/`KIS_CANO`, 계좌 `69****44-01`)로 주문. 장중 틱 파이프라인의 `PAPER_TRADING`/`KIS_ENV=paper`는 **건드리지 않음**(별도 스위치).
+
+- 안전장치: ① `.env`의 `DAILY_LIVE_ENABLED=true`일 때만 주문 전송(기본 꺼짐), `data/daily/live/STOP` 파일이 있으면 즉시 정지 ② **전략이 산 종목만** 관리 — 저널의 체결로 보유를 재구성하고 계좌 실보유와의 최솟값만 사용, 사용자 보유 주식은 보지도 팔지도 않음 ③ 전략 자금 상한 `DAILY_LIVE_CAPITAL`(기본 150만) — 현금은 min(전략 자금 잔액, 계좌 주문가능 현금) ④ 손실 한도 `DAILY_LIVE_MAX_LOSS`(기본 30만) 넘으면 매수 중단(매도는 계속) ⑤ 주문 시점에 1회 금액 `DAILY_LIVE_MAX_ORDER`(기본 80만)·하루 건수 `DAILY_LIVE_MAX_ORDERS`(기본 6) 재검사. 종목 수 `DAILY_LIVE_POSITIONS`(기본 3).
+- 소액 백테스트(검증 구간 2023~): 150만/5종목 CAGR +25.4%·Sharpe 1.07(비싼 종목 못 사서 투자 비중 53%), **150만/3종목 +29.9%·1.01**, 300만/3종목 +29.4%·0.96, 1,000만/5종목 +32.5%·1.15 → 기본 150만/3종목.
+- live plan은 읽기 전용(잔고 조회 `TTTC8434R`)이라 꺼진 상태에서도 실행 가능하고, 자체 모의매매 장부도 함께 갱신(비교용). 모드는 `DAILY_PAPER_MODE=live`로 기본값 지정.
+- **11/21 실전 잔고 조회 정상 확인 — 계좌 주문가능 현금 17,544원.** 소액 실전 시작 전 150만 원 입금 필요.
+
+### 트레이딩 대시보드 (11/21)
+
+`dashboard/index.html`(로컬 파일, gitignore — 계좌·매매 정보 포함) ← `scripts/build_dashboard.py` + `dashboard/trading_template.html`. 매일 16:30 plan 뒤 `daily_paper.ps1`이 자동 재생성. 외부 라이브러리 없이 SVG(오프라인 동작), 다크/라이트, 모바일 폭 대응, 차트마다 십자선 툴팁·표로 보기.
+- 내용: 자체 모의매매 평가금액 · 소액 실전 상태(켜짐/꺼짐/STOP, 입금 필요 경고) · 오늘 신호(진입/근접) · 시장 체력(200일선 위 비율, 상승/하락 수) · 다음 거래일 주문 계획 · 보유 종목 · **신호 레이더**(종목군 60개의 RSI(2)·200일선 대비·30일 추이, 진입/근접/관망/추세 이탈) · 백테스트 전략 vs 기준 곡선 · 시장 체력 추이 · 동일 비중 지수 · 최근 체결 · 시스템 상태(수집 오류·지연).
+- 한국 관례대로 상승 빨강/하락 파랑, ▲▼ 기호 병기.
+- **11/20 기준 시장 상황**: 종목군 60개 중 200일선 위 7%, 11/20 하루 평균 −5.41%(▲7/▼53), 동일 비중 지수 1년 시작 대비 약 90 — 데이터 오류 아님(일별 가격 연속 확인). rsi2는 200일선 위 종목만 사므로 이런 하락장에서는 신호가 거의 없다(설계상 정상).
+
 ## 2026-10-04 ~ 10-25
 
 ### 커밋된 작업 (10/11 ~ 10/19)
@@ -445,7 +461,7 @@
 
 ```powershell
 cd "D:\2_교육\works\Stock"
-.\.venv\Scripts\python.exe -m pytest -q                       # 290개
+.\.venv\Scripts\python.exe -m pytest -q                       # 301개
 .\.venv\Scripts\python.exe scripts\train_lstm.py --batch-size 64   # data/ticks/ticks_[0-9]*.jsonl로 학습 (마지막 날 통째로 검증, lookahead 기본 300)
 .\.venv\Scripts\python.exe -m src.screener                         # 오늘의 선정 종목 출력 (토큰 발급 1분당 1회 주의)
 .\.venv\Scripts\python.exe scripts\backtest.py --symbols 005930 --short 200 --long 1000   # 오프라인 백테스트(장부·Redis 안 건드림, 비용 반영). 옵션은 --help

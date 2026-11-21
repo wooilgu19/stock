@@ -17,3 +17,6 @@ logs/
 # LSTM checkpoints are trained artifacts, not source -- regenerate with
 # scripts/train_lstm.py
 models/*.pt
+
+# Generated daily trading dashboard: embeds account/trade data, local only
+dashboard/index.html
