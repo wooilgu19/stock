@@ -169,6 +169,14 @@
 - 스케줄 등록: 관리자 PowerShell에서 `powershell -ExecutionPolicy Bypass -File scripts\register_daily_paper.ps1`(StockDailyPlan 16:30, StockDailyExecute 08:40·09:01, S4U). 로그 `logs/daily_<명령>_YYYYMMDD.log`.
 - 미확인: 모의투자 서버가 08:30~09:00 장전 동시호가 주문을 받는지(안 받으면 08:40분은 오류 → 09:01 재시도가 장 시작 직후 지정가로 체결), 주문 TR ID(`VTTC0802U/0801U`)가 현재도 유효한지.
 
+### 자체 모의매매(로컬 장부)로 전환 (11/21)
+
+- KIS 모의투자 신청이 막힘: 앱으로 신청했으나 모의투자 계좌번호가 안 보이고, 모의투자 로그인·비밀번호 재등록이 "비밀번호 오류", PC 홈페이지는 보안 통합프로그램 설치 요구. 사용자는 PC 설치를 원하지 않음 → 고객센터 문의는 보류하고 **증권사 계정 없는 자체 모의매매**로 운영 점검부터 하기로 함. 계획: 자체 모의매매 3~5거래일로 운영 흐름 확인 → **소액 실전(100~200만 원)**으로 실제 체결가 측정 → 금액 확대(KIS 모의투자는 건너뜀).
+- `src/daily/local_paper.py` + `daily_paper.py --mode local`(모의투자 키가 없으면 auto가 local 선택). **plan 한 번(16:30)**이 ① 대기 중인 계획을 신호일 다음 거래일 **공식 시가**로 체결 처리(지정가 ±5% 범위 밖이면 미체결, 매도 먼저, 비용 반영, 현금 부족 시 수량 축소) ② 갱신된 장부로 다음 계획 생성. 장부 `data/daily/local/`: `ledger.json`(현금·보유·대기 계획), `trades.csv`, `equity.csv`(날짜별 평가금액), `plan_*.json`. 휴장일 재실행은 "다음 거래일 대기"로 아무것도 안 바뀜. `execute`는 local 모드에서 할 일 없음, `report --mode local`로 성과 요약.
+- 한계: 시가 체결 가정이라 **실제 체결 차이는 측정 못 함**(백테스트의 가장 큰 위험) — 소액 실전에서 측정.
+- **첫 실행(11/21 토)**: 1,000만 원으로 장부 시작, 11/20 종가 기준 신호 없음(다음 거래일 주문 0). 11/24(월) 16:30 실행부터 매일 기록.
+- **스케줄 미등록**(11/21 확인: `StockDailyPlan`/`StockDailyExecute` 없음) — 관리자 PowerShell에서 `scripts\register_daily_paper.ps1` 실행 필요. 자체 모의매매에는 StockDailyPlan만 필요하고, StockDailyExecute는 local 모드에서 "할 일 없음"으로 끝난다.
+
 ## 2026-10-04 ~ 10-25
 
 ### 커밋된 작업 (10/11 ~ 10/19)
@@ -437,7 +445,7 @@
 
 ```powershell
 cd "D:\2_교육\works\Stock"
-.\.venv\Scripts\python.exe -m pytest -q                       # 285개
+.\.venv\Scripts\python.exe -m pytest -q                       # 290개
 .\.venv\Scripts\python.exe scripts\train_lstm.py --batch-size 64   # data/ticks/ticks_[0-9]*.jsonl로 학습 (마지막 날 통째로 검증, lookahead 기본 300)
 .\.venv\Scripts\python.exe -m src.screener                         # 오늘의 선정 종목 출력 (토큰 발급 1분당 1회 주의)
 .\.venv\Scripts\python.exe scripts\backtest.py --symbols 005930 --short 200 --long 1000   # 오프라인 백테스트(장부·Redis 안 건드림, 비용 반영). 옵션은 --help

@@ -151,8 +151,115 @@ def test_cli_plan_dry_run_offline(tmp_path, capsys):
     assert len(list(paper.glob("plan_*_dry.json"))) == 1
 
 
-def test_cli_execute_needs_paper_credentials(tmp_path):
+def test_cli_execute_needs_paper_credentials_in_kis_mode(tmp_path, capsys):
     from scripts.daily_paper import main
 
     with pytest.raises(SystemExit, match="모의투자"):
-        main(["execute", "--paper-dir", str(tmp_path)])
+        main(["execute", "--mode", "kis", "--paper-dir", str(tmp_path)])
+    # auto falls back to the local ledger, where there is nothing to send
+    assert main(["execute", "--paper-dir", str(tmp_path)]) == 0
+    assert "local mode" in capsys.readouterr().out
+
+
+# ---------- local forward test (자체 모의매매) ----------
+
+from src.daily.local_paper import Ledger, mark_to_market, record_equity, settle  # noqa: E402
+from src.daily.paper import PlannedOrder  # noqa: E402
+
+
+def bar_panel(rows: dict) -> Panel:
+    """rows: symbol -> list of (open, close) per business day from 2026-11-02 (Mon)."""
+    index = pd.bdate_range("2026-11-02", periods=len(next(iter(rows.values()))))
+    o = pd.DataFrame({s: [r[0] for r in v] for s, v in rows.items()}, index=index, dtype=float)
+    c = pd.DataFrame({s: [r[1] for r in v] for s, v in rows.items()}, index=index, dtype=float)
+    return Panel(open=o, high=pd.concat([o, c]).groupby(level=0).max(),
+                 low=pd.concat([o, c]).groupby(level=0).min(), close=c, volume=c * 0 + 100)
+
+
+def plan_of(signal_date, orders):
+    return Plan(signal_date=signal_date, created_at="", sizing_equity=0, cash=0, holdings={},
+                orders=[PlannedOrder(*o) for o in orders])
+
+
+def test_settle_fills_at_next_open_within_limits():
+    panel = bar_panel({"000010": [(100, 100), (102, 104)], "000020": [(50, 50), (56, 55)]})
+    ledger = Ledger(cash=10_000)
+    plan = plan_of("2026-11-02", [("000010", "buy", 50, 105, 100.0, "entry"),
+                                  ("000020", "buy", 10, 52, 50.0, "entry")])   # opens 56 > 52
+    day, rows = settle(ledger, plan, panel, CostModel(commission_rate=0.001, sell_tax_rate=0.002))
+    assert day == pd.Timestamp("2026-11-03")
+    assert [r["status"] for r in rows] == ["filled", "unfilled_limit"]
+    assert ledger.holdings["000010"][0] == 50
+    assert ledger.holdings["000010"][2] == "2026-11-03"
+    assert ledger.cash == pytest.approx(10_000 - 50 * 102 * 1.001)
+
+
+def test_settle_sell_realizes_pnl_and_respects_limit():
+    panel = bar_panel({"000010": [(100, 100), (110, 111)]})
+    ledger = Ledger(cash=0, holdings={"000010": [10, 100.0, "2026-10-30"]})
+    plan = plan_of("2026-11-02", [("000010", "sell", 10, 95, 100.0, "signal")])
+    _, [row] = settle(ledger, plan, panel, NO_COSTS)
+    assert row["status"] == "filled" and row["realized_pnl"] == 100
+    assert ledger.holdings == {} and ledger.cash == 1_100
+
+    gap_down = bar_panel({"000010": [(100, 100), (90, 91)]})
+    ledger = Ledger(cash=0, holdings={"000010": [10, 100.0, "2026-10-30"]})
+    _, [row] = settle(ledger, plan, gap_down, NO_COSTS)
+    assert row["status"] == "unfilled_limit" and "000010" in ledger.holdings
+
+
+def test_settle_waits_for_next_trading_day_and_buys_are_cash_limited():
+    panel = bar_panel({"000010": [(100, 100)]})
+    plan = plan_of("2026-11-02", [("000010", "buy", 10, 105, 100.0, "entry")])
+    assert settle(Ledger(cash=1_000), plan, panel, NO_COSTS) == (None, [])
+
+    panel = bar_panel({"000010": [(100, 100), (104, 104)]})
+    ledger = Ledger(cash=500)
+    _, [row] = settle(ledger, plan, panel, NO_COSTS)
+    assert row["quantity"] == 4 and ledger.cash == pytest.approx(84)
+
+
+def test_ledger_round_trip_and_equity_rows(tmp_path):
+    ledger = Ledger(cash=1_000, holdings={"000010": [2, 100.0, "2026-11-03"]}, pending_plan="p.json")
+    ledger.save(tmp_path / "ledger.json")
+    assert Ledger.load(tmp_path / "ledger.json", 0) == ledger
+    assert Ledger.load(tmp_path / "missing.json", 5).cash == 5
+    panel = bar_panel({"000010": [(100, 120)]})
+    row = mark_to_market(ledger, panel)
+    assert row["equity"] == 1_240 and row["positions"] == "000010x2"
+    record_equity(tmp_path / "eq.csv", row)
+    record_equity(tmp_path / "eq.csv", {**row, "equity": 1_250})   # same date replaces
+    assert read_journal(tmp_path / "eq.csv")[0]["equity"] == "1250"
+
+
+def test_cli_local_plan_then_settle(tmp_path, capsys):
+    """Two plan runs a day apart: the second settles the first at the open."""
+    from scripts.daily_paper import main
+
+    daily, history = tmp_path / "daily", tmp_path / "history.csv"
+    days = pd.bdate_range("2025-11-03", periods=261)
+    # steady uptrend (above its 200-day average) with a two-day dip at the end -> RSI(2) < 10
+    prices = list(np.linspace(100, 200, 258)) + [190, 180, 181]
+    write_bars(daily / "000010.csv",
+               [DailyBar(d.date(), p, p, p, p, 100, 1) for d, p in zip(days[:-1], prices[:-1])])
+    with open(history, "w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["as_of", "market", "rank", "symbol", "name", "market_cap"])
+        writer.writerow(["2026-01-02", "KOSPI", 1, "000010", "a", 1])
+    local = tmp_path / "local"
+    common = ["--mode", "local", "--no-refresh", "--dir", str(daily), "--history", str(history),
+              "--local-dir", str(local)]
+    assert main(["plan", *common]) == 0
+    first = capsys.readouterr().out
+    assert "buy  000010" in first
+
+    # the next day's bar arrives: open 181 is inside the buy limit
+    write_bars(daily / "000010.csv",
+               [DailyBar(d.date(), p, p, p, p, 100, 1) for d, p in zip(days, prices)])
+    assert main(["plan", *common]) == 0
+    second = capsys.readouterr().out
+    assert "settled" in second and "filled" in second
+    ledger = Ledger.load(local / "ledger.json", 0)
+    assert "000010" in ledger.holdings
+    assert main(["report", "--mode", "local", "--local-dir", str(local)]) == 0
+    assert "자체 모의매매" in capsys.readouterr().out

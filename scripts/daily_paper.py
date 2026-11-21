@@ -4,13 +4,18 @@ r"""Daily swing paper trading on the KIS 모의투자 server (see src/daily/pape
     .venv\Scripts\python.exe scripts\daily_paper.py execute    # next morning (08:40)
     .venv\Scripts\python.exe scripts\daily_paper.py report     # fills vs open
 
-``plan`` without 모의투자 credentials (KIS_PAPER_APPKEY/APPSECRET/CANO) runs
-as a dry run against an empty account of --capital.  ``execute`` refuses to
-run without them.  Market data always uses the real-server KIS_* keys
-(read-only quotes); orders and balances use the 모의투자 keys only.
+Modes (--mode, default auto = kis if 모의투자 credentials exist, else local):
+  local  자체 모의매매: no broker. ``plan`` first settles the pending plan at
+         the next trading day's open into data/daily/local/, then plans the
+         next open. ``execute`` has nothing to do.
+  kis    KIS 모의투자 server: ``plan`` reads the paper account, ``execute``
+         sends the orders (needs KIS_PAPER_APPKEY/APPSECRET/CANO).
+``plan --dry-run`` plans against an empty account and changes nothing.
+Market data always uses the real-server KIS_* keys (read-only quotes).
 """
 
 import argparse
+import csv
 import sys
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -23,6 +28,9 @@ from src.backtest import CostModel  # noqa: E402
 from src.config import Settings  # noqa: E402
 from src.daily.backtest import DailyConfig, load_panel  # noqa: E402
 from src.daily.data import read_bars, update_cache  # noqa: E402
+from src.daily.local_paper import (  # noqa: E402
+    Ledger, append_trades, mark_to_market, record_equity, settle,
+)
 from src.daily.paper import (  # noqa: E402
     AccountSnapshot, Plan, apply_fills, build_plan, entry_dates_from_journal, fetch_account,
     read_journal, write_journal,
@@ -52,27 +60,112 @@ def paper_client(settings: Settings) -> KISRestClient:
                          settings.kis_paper_appsecret)
 
 
+def resolve_mode(args, settings: Settings) -> str:
+    if args.mode == "auto":
+        return "kis" if paper_ready(settings) else "local"
+    return args.mode
+
+
+def costs_of(args) -> CostModel:
+    return CostModel(commission_rate=args.commission, sell_tax_rate=args.sell_tax)
+
+
+def make_plan(args, history, panel, account: AccountSnapshot, entry_dates, now) -> Plan:
+    cfg = DailyConfig(max_positions=args.positions, costs=costs_of(args))
+    return build_plan(panel, STRATEGIES[args.strategy](), account, cfg,
+                      eligible=eligibility(history, panel.close.index, panel.symbols),
+                      capital=args.capital, band=args.band, entry_dates=entry_dates, now=now)
+
+
+def print_plan(plan: Plan, path: Path) -> None:
+    print(f"signal date {plan.signal_date} | sizing equity {plan.sizing_equity:,} | "
+          f"cash {plan.cash:,} | holdings {plan.holdings or '-'}")
+    if not plan.orders:
+        print("no orders for the next open")
+    for o in plan.orders:
+        print(f"  {o.side:4} {o.symbol} x{o.quantity:<5} limit {o.limit_price:>9,}  "
+              f"(close {o.ref_close:,.0f}, {o.reason})")
+    print(f"wrote {path}")
+
+
 def cmd_plan(args, settings: Settings) -> int:
     now = datetime.now(KST)
+    if args.dry_run:
+        history, panel = load_market(args, settings, (), now)
+        plan = make_plan(args, history, panel, AccountSnapshot(args.capital, {}), {}, now)
+        out_dir = Path(args.paper_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / f"plan_{plan.signal_date.replace('-', '')}_dry.json"
+        path.write_text(plan.to_json(), encoding="utf-8")
+        print(f"dry run: empty account of {args.capital:,.0f}, nothing recorded", file=sys.stderr)
+        print_plan(plan, path)
+        return 0
+    if resolve_mode(args, settings) == "local":
+        return plan_local(args, settings, now)
+    return plan_kis(args, settings, now)
+
+
+def plan_local(args, settings: Settings, now: datetime) -> int:
+    local_dir = Path(args.local_dir)
+    ledger_path = local_dir / "ledger.json"
+    ledger = Ledger.load(ledger_path, args.capital)
+    pending = None
+    if ledger.pending_plan:
+        pending = Plan.from_json((local_dir / ledger.pending_plan).read_text(encoding="utf-8"))
+    extra = set(ledger.holdings) | ({o.symbol for o in pending.orders} if pending else set())
+    history, panel = load_market(args, settings, extra, now)
+
+    if pending is not None:
+        day, rows = settle(ledger, pending, panel, costs_of(args))
+        if day is None:
+            print(f"local: plan {pending.signal_date} waits for the next trading day; nothing new")
+            record_equity(local_dir / "equity.csv", mark_to_market(ledger, panel))
+            ledger.save(ledger_path)
+            return 0
+        append_trades(local_dir / "trades.csv", rows)
+        for r in rows:
+            print(f"  settled {r['trade_date']} {r['side']:4} {r['symbol']} x{r['quantity']} "
+                  f"{r['status']} open {r.get('open_price') or '-'} limit {r['limit_price']}")
+        ledger.pending_plan = None
+
+    plan = make_plan(args, history, panel, ledger.snapshot(), ledger.entry_dates(), now)
+    name = f"plan_{plan.signal_date.replace('-', '')}.json"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    (local_dir / name).write_text(plan.to_json(), encoding="utf-8")
+    ledger.pending_plan = name
+    equity = mark_to_market(ledger, panel)
+    record_equity(local_dir / "equity.csv", equity)
+    ledger.save(ledger_path)
+    print(f"local ledger {equity['date']}: equity {equity['equity']:,} (cash {equity['cash']:,}, "
+          f"holdings {equity['holdings_value']:,}) {equity['positions']}")
+    print_plan(plan, local_dir / name)
+    return 0
+
+
+def plan_kis(args, settings: Settings, now: datetime) -> int:
     out_dir = Path(args.paper_dir)
     journal_path = out_dir / "journal.csv"
     journal = read_journal(journal_path)
-    live = paper_ready(settings) and not args.dry_run
+    broker = paper_client(settings)
+    account = fetch_account(broker, settings.kis_paper_cano, settings.kis_paper_acnt_prdt_cd)
+    reconcile(broker, settings, journal, Path(args.dir))
+    write_journal(journal_path, journal)
+    history, panel = load_market(args, settings, set(account.holdings), now)
+    plan = make_plan(args, history, panel, account, entry_dates_from_journal(journal), now)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"plan_{plan.signal_date.replace('-', '')}.json"
+    path.write_text(plan.to_json(), encoding="utf-8")
+    print_plan(plan, path)
+    return 0
 
-    if live:
-        broker = paper_client(settings)
-        account = fetch_account(broker, settings.kis_paper_cano, settings.kis_paper_acnt_prdt_cd)
-        reconcile(broker, settings, journal, Path(args.dir))
-        write_journal(journal_path, journal)
-    else:
-        print("dry run: no 모의투자 credentials (or --dry-run); empty account of "
-              f"{args.capital:,.0f}", file=sys.stderr)
-        account = AccountSnapshot(cash=args.capital, holdings={})
 
+def load_market(args, settings: Settings, extra_symbols, now: datetime):
+    """(history, panel) for the latest universe members plus ``extra_symbols``,
+    refreshing the cache first; drops today's bar while the market is open."""
     history = read_history(args.history, args.top)
     latest = history["as_of"].max()
-    members = sorted(history.loc[history["as_of"] == latest, "symbol"])
-    symbols = sorted(set(members) | set(account.holdings))
+    members = set(history.loc[history["as_of"] == latest, "symbol"])
+    symbols = sorted(members | set(extra_symbols))
 
     if not args.no_refresh:
         quotes = KISRestClient(settings.kis_base_url, settings.kis_appkey, settings.kis_appsecret)
@@ -84,27 +177,7 @@ def cmd_plan(args, settings: Settings) -> int:
         panel = type(panel)(*(f.iloc[:-1] for f in (panel.open, panel.high, panel.low,
                                                      panel.close, panel.volume)))
         print("market not closed yet: using the previous close", file=sys.stderr)
-
-    strategy = STRATEGIES[args.strategy]()
-    cfg = DailyConfig(max_positions=args.positions,
-                      costs=CostModel(commission_rate=args.commission, sell_tax_rate=args.sell_tax))
-    plan = build_plan(panel, strategy, account, cfg,
-                      eligible=eligibility(history, panel.close.index, panel.symbols),
-                      capital=args.capital, band=args.band,
-                      entry_dates=entry_dates_from_journal(journal), now=now)
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    name = f"plan_{plan.signal_date.replace('-', '')}{'_dry' if not live else ''}.json"
-    (out_dir / name).write_text(plan.to_json(), encoding="utf-8")
-    print(f"signal date {plan.signal_date} | sizing equity {plan.sizing_equity:,} | "
-          f"cash {plan.cash:,} | holdings {plan.holdings or '-'}")
-    if not plan.orders:
-        print("no orders for the next open")
-    for o in plan.orders:
-        print(f"  {o.side:4} {o.symbol} x{o.quantity:<5} limit {o.limit_price:>9,}  "
-              f"(close {o.ref_close:,.0f}, {o.reason})")
-    print(f"wrote {out_dir / name}")
-    return 0
+    return history, panel
 
 
 def latest_plan(out_dir: Path) -> Path | None:
@@ -113,6 +186,9 @@ def latest_plan(out_dir: Path) -> Path | None:
 
 
 def cmd_execute(args, settings: Settings) -> int:
+    if resolve_mode(args, settings) == "local":
+        print("local mode: orders are settled at the next plan run; nothing to execute")
+        return 0
     if not paper_ready(settings):
         raise SystemExit("execute needs 모의투자 credentials (KIS_PAPER_APPKEY/APPSECRET/CANO)")
     now = datetime.now(KST)
@@ -179,7 +255,38 @@ def reconcile(broker: KISRestClient, settings: Settings, journal: list[dict], da
     print(f"reconciled {changed} order(s)", file=sys.stderr)
 
 
+def report_local(args) -> int:
+    local_dir = Path(args.local_dir)
+    equity_path, trades_path = local_dir / "equity.csv", local_dir / "trades.csv"
+    if not equity_path.exists():
+        print("local ledger is empty (run plan first)")
+        return 0
+    with open(equity_path, encoding="utf-8", newline="") as handle:
+        equity = list(csv.DictReader(handle))
+    trades = []
+    if trades_path.exists():
+        with open(trades_path, encoding="utf-8", newline="") as handle:
+            trades = list(csv.DictReader(handle))
+    last = float(equity[-1]["equity"])
+    print(f"자체 모의매매 {equity[0]['date']} ~ {equity[-1]['date']}: equity {last:,.0f} "
+          f"({last / args.capital - 1:+.2%} vs capital {args.capital:,.0f})")
+    filled = [t for t in trades if t["status"] == "filled"]
+    closed = [t for t in filled if t["side"] == "sell" and t.get("realized_pnl")]
+    wins = sum(float(t["realized_pnl"]) > 0 for t in closed)
+    print(f"orders {len(trades)} | filled {len(filled)} | not filled {len(trades) - len(filled)} | "
+          f"closed trades {len(closed)} (wins {wins}) | realized "
+          f"{sum(float(t['realized_pnl']) for t in closed):+,.0f}")
+    for row in equity[-10:]:
+        print(f"  {row['date']} equity {float(row['equity']):>12,.0f}  {row['positions']}")
+    for t in trades[-10:]:
+        print(f"  {t['trade_date']} {t['side']:4} {t['symbol']} x{t['quantity']} {t['status']} "
+              f"open {t.get('open_price') or '-'} pnl {t.get('realized_pnl') or '-'}")
+    return 0
+
+
 def cmd_report(args, settings: Settings) -> int:
+    if resolve_mode(args, settings) == "local":
+        return report_local(args)
     journal = read_journal(Path(args.paper_dir) / "journal.csv")
     if not journal:
         print("journal is empty")
@@ -202,6 +309,8 @@ def cmd_report(args, settings: Settings) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Daily swing paper trading (KIS 모의투자)")
     parser.add_argument("command", choices=["plan", "execute", "report"])
+    parser.add_argument("--mode", choices=["auto", "local", "kis"], default="auto",
+                        help="auto: kis when 모의투자 credentials exist, else local")
     parser.add_argument("--strategy", choices=sorted(STRATEGIES), default="rsi2")
     parser.add_argument("--positions", type=int, default=5)
     parser.add_argument("--capital", type=float, default=10_000_000,
@@ -212,6 +321,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--top", type=int, default=30)
     parser.add_argument("--dir", default="data/daily")
     parser.add_argument("--paper-dir", default="data/daily/paper")
+    parser.add_argument("--local-dir", default="data/daily/local")
     parser.add_argument("--commission", type=float, default=0.000176923)
     parser.add_argument("--sell-tax", type=float, default=0.0020)
     parser.add_argument("--dry-run", action="store_true", help="plan: ignore the paper account")
