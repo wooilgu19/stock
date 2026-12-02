@@ -22,6 +22,7 @@ import argparse
 import csv
 import os
 import sys
+import traceback
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -33,7 +34,7 @@ from src.api.kis_rest import KISOrderExecutor, KISOrderStatusProvider, KISRestCl
 from src.backtest import CostModel  # noqa: E402
 from src.config import Settings  # noqa: E402  (loads .env)
 from src.daily.backtest import DailyConfig, load_panel  # noqa: E402
-from src.daily.data import read_bars, update_cache  # noqa: E402
+from src.daily.data import fetch_daily, read_bars, update_cache  # noqa: E402
 from src.daily.live import (  # noqa: E402
     LiveLimits, apply_loss_stop, order_blocker, send_blockers, strategy_account, strategy_book,
 )
@@ -54,6 +55,7 @@ CLOSE_FINAL = time(15, 40)       # daily bar is final after the close + closing 
 # fill near the open the backtest assumes; a run delayed past this window
 # (PC asleep at 08:40, StartWhenAvailable firing at noon) skips the day.
 EXECUTE_WINDOW = (time(8, 30), time(9, 10))
+CALENDAR_SYMBOL = "005930"       # its daily bars tell which days were trading days
 
 
 @dataclass(frozen=True)
@@ -170,10 +172,18 @@ def cmd_plan(args, settings: Settings) -> int:
         return plan_local(args, settings, now)
     if mode == "live":
         quotes = quotes_client(settings)
-        result = plan_live(args, settings, now, quotes)
+        failed = False
+        try:
+            result = plan_live(args, settings, now, quotes)
+        except (Exception, SystemExit):  # broker_for raises SystemExit on bad credentials
+            # a real-account problem must not cost the local ledger its day
+            traceback.print_exc()
+            print("LIVE PLAN FAILED: no new live plan written")
+            result, failed = 1, True
         if not args.no_local:
             print("--- local ledger (comparison) ---")
-            plan_local(args, settings, now, quotes=quotes, refresh=False)
+            # the live run refreshes the bars; if it failed they may be old
+            plan_local(args, settings, now, quotes=quotes, refresh=failed)
         return result
     return plan_kis(args, settings, now)
 
@@ -269,6 +279,22 @@ def latest_plan(out_dir: Path) -> Path | None:
     return plans[-1] if plans else None
 
 
+def require_fresh_plan(client, plan: Plan, today: date) -> None:
+    """Refuse a real-money plan that is not from the last completed session
+    (a failed or missed 16:30 run leaves an older plan as the newest file).
+    Asks KIS because the bar cache is stale in exactly that case; fails closed."""
+    try:
+        bars = fetch_daily(client, CALENDAR_SYMBOL, today - timedelta(days=20), today)
+    except Exception as exc:
+        raise SystemExit(f"cannot check the plan date, nothing sent: {exc}") from exc
+    sessions = [b.date for b in bars if b.date < today]
+    if not sessions:
+        raise SystemExit("cannot check the plan date, nothing sent: no daily bars")
+    if plan.signal_date != max(sessions).isoformat():
+        raise SystemExit(f"plan {plan.signal_date} is not from the last session "
+                         f"{max(sessions)}; nothing sent")
+
+
 def cmd_execute(args, settings: Settings) -> int:
     mode = resolve_mode(args, settings)
     if mode == "local":
@@ -295,6 +321,9 @@ def cmd_execute(args, settings: Settings) -> int:
             raise SystemExit(f"plan {plan.signal_date} is stale (more than 5 days old)")
         if now.weekday() >= 5 or not EXECUTE_WINDOW[0] <= now.time() <= EXECUTE_WINDOW[1]:
             raise SystemExit("outside the 08:30-09:10 weekday order window; skipping today")
+
+    if not broker.paper and plan.orders:
+        require_fresh_plan(broker.client, plan, now.date())  # --force does not skip this
 
     journal_path = broker.directory / "journal.csv"
     journal = read_journal(journal_path)

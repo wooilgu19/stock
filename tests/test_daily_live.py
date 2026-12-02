@@ -101,3 +101,84 @@ def test_cli_live_execute_refuses_when_not_armed(tmp_path, monkeypatch, capsys):
     args = build_parser().parse_args(["execute", "--mode", "live", "--live-dir", str(tmp_path)])
     assert cmd_execute(args, settings) == 0          # returns before any network call
     assert "not armed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("error", [RuntimeError("balance failed"), SystemExit("live mode: bad")])
+def test_live_plan_failure_still_runs_local(monkeypatch, capsys, error):
+    import scripts.daily_paper as dp
+    from src.config import Settings
+
+    calls = []
+
+    def fail(*args):
+        raise error
+
+    monkeypatch.setattr(dp, "plan_live", fail)
+    monkeypatch.setattr(dp, "plan_local", lambda *a, **kw: calls.append(kw["refresh"]) or 0)
+    args = dp.build_parser().parse_args(["plan", "--mode", "live"])
+    assert dp.cmd_plan(args, Settings()) == 1
+    assert calls == [True]
+    assert "LIVE PLAN FAILED" in capsys.readouterr().out
+
+
+def test_live_plan_success_reuses_refreshed_bars(monkeypatch):
+    import scripts.daily_paper as dp
+    from src.config import Settings
+
+    calls = []
+    monkeypatch.setattr(dp, "plan_live", lambda *a: 0)
+    monkeypatch.setattr(dp, "plan_local", lambda *a, **kw: calls.append(kw["refresh"]) or 0)
+    assert dp.cmd_plan(dp.build_parser().parse_args(["plan", "--mode", "live"]), Settings()) == 0
+    assert calls == [False]
+
+
+@pytest.mark.parametrize("sessions, error", [
+    (["2026-12-01", "2026-12-02"], None),
+    (["2026-12-02", "2026-12-03"], None),                       # today's bar does not count
+    (["2026-12-01"], "not from the last session"),              # plan newer than any session
+    ([], "no daily bars"),
+    (RuntimeError("offline"), "offline"),
+])
+def test_require_fresh_plan(monkeypatch, sessions, error):
+    import scripts.daily_paper as dp
+    from types import SimpleNamespace
+
+    def fetch(*args):
+        if isinstance(sessions, Exception):
+            raise sessions
+        return [SimpleNamespace(date=date.fromisoformat(d)) for d in sessions]
+
+    monkeypatch.setattr(dp, "fetch_daily", fetch)
+    plan = SimpleNamespace(signal_date="2026-12-02")
+    if error is None:
+        dp.require_fresh_plan(None, plan, date(2026, 12, 3))
+    else:
+        with pytest.raises(SystemExit, match=error):
+            dp.require_fresh_plan(None, plan, date(2026, 12, 3))
+
+
+def test_armed_execute_sends_nothing_from_an_old_plan(tmp_path, monkeypatch):
+    import scripts.daily_paper as dp
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+    from src.config import Settings
+
+    today = datetime.now(dp.KST).date()
+    old, last = today - timedelta(days=3), today - timedelta(days=1)
+    plan = Plan(signal_date=old.isoformat(), created_at="", sizing_equity=0, cash=0, holdings={},
+                orders=[PlannedOrder("000810", "buy", 1, 100, 100.0, "entry")])
+    (tmp_path / "plan_old.json").write_text(plan.to_json(), encoding="utf-8")
+    monkeypatch.setenv("DAILY_LIVE_ENABLED", "true")
+    monkeypatch.setattr(dp, "fetch_daily", lambda *a: [SimpleNamespace(date=old),
+                                                       SimpleNamespace(date=last)])
+
+    def no_orders(*args, **kwargs):
+        raise AssertionError("must not reach the order code")
+
+    monkeypatch.setattr(dp, "KISOrderExecutor", no_orders)
+    monkeypatch.setattr(dp, "fetch_account", no_orders)
+    settings = Settings(kis_cano="12345678", kis_appkey="k", kis_appsecret="s")
+    args = dp.build_parser().parse_args(
+        ["execute", "--mode", "live", "--live-dir", str(tmp_path), "--force"])
+    with pytest.raises(SystemExit, match="not from the last session"):
+        dp.cmd_execute(args, settings)
