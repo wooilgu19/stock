@@ -322,7 +322,10 @@ def cmd_execute(args, settings: Settings) -> int:
         if now.weekday() >= 5 or not EXECUTE_WINDOW[0] <= now.time() <= EXECUTE_WINDOW[1]:
             raise SystemExit("outside the 08:30-09:10 weekday order window; skipping today")
 
-    if not broker.paper and plan.orders:
+    if not plan.orders:
+        print(f"[{broker.name}] plan {plan.signal_date} has no orders; nothing sent")
+        return 0
+    if not broker.paper:
         require_fresh_plan(broker.client, plan, now.date())  # --force does not skip this
 
     journal_path = broker.directory / "journal.csv"
